@@ -1,0 +1,269 @@
+"""Check release archives and carry qualified bytes into publication."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import zipfile
+
+from hex_contract import (DECLARATION, MAX_COMPRESSED, MAX_MARKER, PACKAGE, VERSION,
+                          artifact_name, changelog_section, declarations, git_file, hex_contents,
+                          matches_legacy_tag, mix_version, package_directory, package_path,
+                          require, tag_name, tar_files, unique_object)
+
+SHA = r'[0-9a-f]{40}'
+HASH = r'[0-9a-f]{64}'
+QUALIFIED_FILES = {'package.tar', 'docs.tar.gz', 'qualified.json'}
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def git(*args):
+    return subprocess.check_output(['git', '--no-replace-objects', *args], stderr=subprocess.DEVNULL)
+
+
+def gh(*args):
+    return subprocess.check_output(['gh', 'api', *args], stderr=subprocess.DEVNULL)
+
+
+def output(**fields):
+    with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as handle:
+        for name, value in fields.items():
+            print(f'{name}={value}', file=handle)
+
+
+def file_differences(files, expected):
+    return sorted(expected - files.keys()), sorted(files.keys() - expected)
+
+
+def checkout_declaration(package, directory, commit):
+    require(git('rev-parse', 'HEAD').decode().strip() == commit, 'checkout differs from release commit')
+    spec = declarations(git('show', f'{commit}:{DECLARATION}')).get(package)
+    require(spec and spec['directory'] == directory, 'publish inputs differ from the package declaration')
+    return spec
+
+
+def check_source(commit, directory, files, *, repo='.'):
+    for path, data in files.items():
+        source = package_path(directory, path)
+        require(git_file(repo, commit, source) == data, f'packaged file differs from the committed file: {path}')
+
+
+def check_metadata(package, spec, files, work):
+    metadata = json.loads((work / 'metadata.json').read_bytes(), object_pairs_hook=unique_object)
+    version = metadata['version']
+    require(isinstance(version, str) and re.fullmatch(VERSION, version)
+            and mix_version(files['mix.exs']) == version,
+            'archive version differs from the committed mix.exs version')
+    require(metadata['app'] == spec['app'] and metadata['name'] == package.rsplit('/', 1)[-1],
+            'archive name or OTP app differs from the committed declaration')
+    require(metadata['requirements'] == spec['requirements'],
+            'archive requirements differ from the committed declaration')
+    paths = metadata['files']
+    require(isinstance(paths, list) and all(isinstance(path, str) for path in paths)
+            and len(set(paths)) == len(paths), 'archive metadata has invalid or duplicate paths')
+    directories = {str(parent) for name in files for parent in Path(name).parents if str(parent) != '.'}
+    require(set(files) <= set(paths) <= set(files) | directories,
+            'archive metadata files differ from the committed file set')
+    return version
+
+
+def qualify(package, directory, commit, work):
+    spec = checkout_declaration(package, directory, commit)
+    files = hex_contents((work / 'package.tar').read_bytes())
+    missing, extra = file_differences(files, set(spec['files']))
+    require(not missing and not extra, f'package file set differs; missing={missing}, unexpected={extra}')
+    check_source(commit, directory, files)
+    check_metadata(package, spec, files, work)
+    for name, data in files.items():
+        path = work / 'unpacked' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+def docs_commit(archive, name, version):
+    require(len(archive) <= MAX_COMPRESSED, 'docs archive exceeds its size limit')
+    markers = tar_files(archive, 'r:gz', markers={'index.html', 'release.json'})
+    require(set(markers) == {'index.html', 'release.json'}, 'docs lack root index.html or release.json')
+    record = json.loads(markers['release.json'], object_pairs_hook=unique_object)
+    require(isinstance(record, dict) and set(record) == {'package', 'version', 'commit'}
+            and record['package'] == name and record['version'] == version
+            and isinstance(record['commit'], str) and re.fullmatch(SHA, record['commit']),
+            'docs release.json differs from the package identity')
+    return record['commit']
+
+
+def qualification_artifact(repository, run_id, commit, name, run, jobs, artifacts):
+    require(run.get('path') == '.github/workflows/ci.yml' and run.get('event') == 'push'
+            and run.get('head_repository', {}).get('full_name', '').lower() == repository.lower()
+            and run.get('head_sha') == commit and run.get('head_branch') == f'kci/{commit}'
+            and run.get('status') == 'completed' and run.get('conclusion') == 'success',
+            'run is not the successful ci.yml qualification on the release commit')
+    qualified = [job for page in jobs for job in page['jobs'] if job.get('name') == 'qualified']
+    require(len(qualified) == 1 and qualified[0].get('conclusion') == 'success',
+            'qualification run does not have a successful qualified job')
+    found = [a for page in artifacts for a in page['artifacts'] if a.get('name') == name]
+    require(len(found) == 1, 'qualification must contain exactly one artifact for this package')
+    artifact, = found
+    require(artifact.get('expired') is False and artifact.get('workflow_run', {}).get('id') == int(run_id)
+            and artifact.get('workflow_run', {}).get('head_sha') == commit
+            and re.fullmatch(r'sha256:' + HASH, artifact.get('digest') or '')
+            and type(artifact.get('id')) is int and artifact['id'] > 0,
+            'qualified package artifact is expired or has invalid provenance')
+    return artifact
+
+
+def unpack_qualification(archive, expected_digest, directory):
+    require('sha256:' + digest(archive) == expected_digest, 'qualified artifact ZIP differs from GitHub digest')
+    with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+        members = zipped.infolist()
+        names = {item.filename for item in members}
+        require('docs.tar.gz' in names, 'qualified artifact must include docs.tar.gz')
+        require(names == QUALIFIED_FILES and len(members) == len(QUALIFIED_FILES),
+                'qualified artifact has unexpected or duplicate entries')
+        for item in members:
+            kind = stat.S_IFMT(item.external_attr >> 16)
+            limit = MAX_MARKER if item.filename == 'qualified.json' else MAX_COMPRESSED
+            require(kind in (0, stat.S_IFREG) and not item.is_dir() and item.file_size <= limit,
+                    'qualified artifact contains a linked or oversized entry')
+        for item in members:
+            with zipped.open(item) as member:
+                data = member.read(item.file_size + 1)
+            require(len(data) == item.file_size, 'qualified artifact entry is truncated')
+            (directory / item.filename).write_bytes(data)
+
+
+def download_qualification(repository, run_id, commit, name, *, run=None):
+    api = f'repos/{repository}/actions/runs/{run_id}'
+    if run is None:
+        run = json.loads(gh(api))
+    jobs = json.loads(gh('--paginate', '--slurp', f'{api}/jobs?filter=latest&per_page=100'))
+    artifacts = json.loads(gh('--paginate', '--slurp', f'{api}/artifacts?per_page=100'))
+    artifact = qualification_artifact(repository, run_id, commit, name, run, jobs, artifacts)
+    zipped = gh(f'repos/{repository}/actions/artifacts/{artifact["id"]}/zip')
+    return zipped, artifact['digest']
+
+
+def qualification(repository, run_id, commit, name, directory):
+    zipped, checksum = download_qualification(repository, run_id, commit, name)
+    unpack_qualification(zipped, checksum, directory)
+
+
+def qualified_run(repository, commit):
+    endpoint = (f'repos/{repository}/actions/workflows/ci.yml/runs?head_sha={commit}'
+                '&status=success&per_page=100')
+    pages = json.loads(gh('--paginate', '--slurp', endpoint))
+    runs = [run for page in pages for run in page['workflow_runs']
+            if run.get('head_sha') == commit and run.get('head_branch') == f'kci/{commit}'
+            and run.get('event') == 'push' and run.get('conclusion') == 'success']
+    require(runs, 'no successful ci.yml qualification for the release commit')
+    return str(max(runs, key=lambda run: (run['run_started_at'], run['id']))['id'])
+
+
+def fetch(package, directory, commit, work, qualified_run, default_branch):
+    repository = os.environ['GITHUB_REPOSITORY']
+    require(os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+            and os.environ['GITHUB_REF'] == f'refs/heads/{default_branch}'
+            and os.environ['GITHUB_WORKFLOW_REF'] ==
+            f'{repository}/.github/workflows/publish.yml@refs/heads/{default_branch}',
+            'publication must be dispatched from the default branch publish.yml')
+    checkout_declaration(package, directory, commit)
+    require(git('rev-parse', '--is-shallow-repository').strip() == b'false',
+            'publication requires full checkout history and tags')
+    git('merge-base', '--is-ancestor', commit, f'refs/remotes/origin/{default_branch}')
+    qualification(repository, qualified_run, commit, artifact_name(package), work)
+
+
+def check_qualified(package, directory, commit, work, spec, *, repo='.'):
+    artifact = (work / 'package.tar').read_bytes()
+    files = hex_contents(artifact)
+    missing, extra = file_differences(files, set(spec['files']))
+    require(not missing and not extra, 'qualified artifact file set differs from its package declaration')
+    check_source(commit, directory, files, repo=repo)
+    version = check_metadata(package, spec, files, work)
+    changelog_section(files, version, stamped=True)
+    docs = (work / 'docs.tar.gz').read_bytes()
+    expected = {**identity(package, directory, commit, version),
+                'package_sha256': digest(artifact), 'docs_sha256': digest(docs)}
+    manifest = json.loads((work / 'qualified.json').read_bytes(), object_pairs_hook=unique_object)
+    require(manifest == expected, 'qualified artifact identity or file checksums differ')
+    require(docs_commit(docs, package.rsplit('/', 1)[-1], version) == commit, 'qualified docs name another commit')
+    return expected, files
+
+
+def plan(package, directory, commit, work):
+    spec = checkout_declaration(package, directory, commit)
+    manifest, files = check_qualified(package, directory, commit, work, spec)
+    version = manifest['version']
+    refuse_tags(package, version, files, directory)
+    (work / 'aliases.json').write_text(json.dumps(spec.get('aliases', [])), encoding='utf-8')
+    return version
+
+
+def refuse_tags(package, version, files, directory, *, repo='.'):
+    tags = set(git('-C', str(repo), 'tag', '--list', tag_name(package, version), 'v' + version).decode().splitlines())
+    require(tag_name(package, version) not in tags, f'package tag already exists: {tag_name(package, version)}')
+    require(not matches_legacy_tag(repo, tags, package, version, files, directory),
+            f'legacy tag already exists: v{version}')
+
+
+def identity(package, directory, commit, version):
+    return {'package': package, 'directory': directory, 'commit': commit, 'version': version}
+
+
+def assemble_release_assets(package, directory, commit, work, version, assets, *, repo='.'):
+    name = package.rsplit('/', 1)[-1]
+    served = (work / 'served-docs.tar.gz').read_bytes()
+    published = docs_commit(served, name, version)
+    require(published == commit, 'served docs name another commit')
+    package_bytes = (work / 'package.tar').read_bytes()
+    check_source(published, directory, hex_contents(package_bytes), repo=repo)
+    assets.mkdir(parents=True, exist_ok=True)
+    sums = []
+    for filename, data in ((f'{name}-{version}.tar', package_bytes),
+                           (f'{name}-{version}-docs.tar.gz', served)):
+        (assets / filename).write_bytes(data)
+        sums.append(f'{digest(data)}  {filename}\n')
+    (assets / 'SHA256SUMS').write_text(''.join(sums), encoding='ascii')
+    return published
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == 'artifact-name':
+        print(artifact_name(sys.argv[2]))
+        return
+    mode, package, directory, commit, work, *extra = sys.argv[1:]
+    require(re.fullmatch(PACKAGE, package) and re.fullmatch(SHA, commit), 'invalid Hex package or commit')
+    directory = package_directory(directory)
+    work = Path(work)
+    if mode == 'qualify':
+        qualify(package, directory, commit, work)
+    elif mode == 'fetch':
+        run, default_branch = extra
+        run = run or qualified_run(os.environ['GITHUB_REPOSITORY'], commit)
+        require(re.fullmatch(r'[1-9][0-9]*', run), 'qualification-run must be a positive run ID')
+        fetch(package, directory, commit, work, run, default_branch)
+        print(run)
+    elif mode == 'plan':
+        output(version=plan(package, directory, commit, work))
+    elif mode == 'read-back':
+        version, assets = extra
+        output(commit=assemble_release_assets(package, directory, commit, work, version, Path(assets)))
+    else:
+        raise ValueError('invalid archive operation')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, EOFError, ValueError, KeyError, AttributeError, subprocess.SubprocessError,
+            tarfile.TarError, zipfile.BadZipFile) as error:
+        message = str(error) if type(error) is ValueError else 'could not read source or release evidence'
+        raise SystemExit(f'Hex publication refused: {message}') from None

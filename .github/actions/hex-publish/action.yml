@@ -1,0 +1,95 @@
+name: Qualify or publish a Hex package
+description: Verify a Hex package and carry the exact qualified archives from CI through registry read-back
+inputs:
+  operation:
+    description: qualify, upload or read-back
+    required: true
+  package:
+    description: Hex registry identity, NAME for public Hex or baselabs/NAME for private Hex
+    required: true
+  package-directory:
+    description: Directory relative to the source checkout, or an explicit dot for the root
+    required: true
+  release-commit:
+    description: Full qualified release commit for all publication operations
+    required: false
+  qualification-run:
+    description: Exact ci.yml run ID. Required for read-back. Upload defaults to the newest successful run of the release commit.
+    required: false
+  qualification-sha256:
+    description: SHA-256 of the qualified manifest output by upload, required for read-back
+    required: false
+  release-assets-directory:
+    description: Absolute path for the served release assets, required in read-back
+    required: false
+  organization-read-key:
+    description: Hex organization API-read key, used only in upload
+    required: false
+outputs:
+  version:
+    description: Qualified package version from upload
+    value: ${{ steps.release.outputs.version }}
+  qualification-run:
+    description: Exact ci.yml run used by upload
+    value: ${{ steps.release.outputs.qualification-run }}
+  qualification-sha256:
+    description: SHA-256 of the qualified manifest verified by upload
+    value: ${{ steps.release.outputs.qualification-sha256 }}
+  package-sha256:
+    description: Checksum of the qualified package archive
+    value: ${{ steps.release.outputs.package-sha256 }}
+  commit:
+    description: Published commit from the served documentation
+    value: ${{ steps.release.outputs.commit }}
+runs:
+  using: composite
+  steps:
+    - id: scratch
+      shell: bash
+      env:
+        HEX_ACTION_REF: ${{ github.action_ref }}
+        HEX_ACTION_PATH: ${{ github.action_path }}
+        HEX_RELEASE_PACKAGE: ${{ inputs.package }}
+      run: |
+        set -euo pipefail
+        [[ "$HEX_ACTION_REF" =~ ^[0-9a-f]{40}$ ]] ||
+          { echo 'Pin hex-publish to a full commit SHA'; exit 1; }
+        artifact="$(python3 -B -E -s "$HEX_ACTION_PATH/archive.py" artifact-name "$HEX_RELEASE_PACKAGE")"
+        work="$(mktemp -d "$RUNNER_TEMP/hex-publish.XXXXXX")"
+        printf 'work=%s\nartifact=%s\n' "$work" "$artifact" >> "$GITHUB_OUTPUT"
+
+    - id: release
+      shell: bash
+      env:
+        HEX_ACTION_PATH: ${{ github.action_path }}
+        HEX_RELEASE_WORK: ${{ steps.scratch.outputs.work }}
+        HEX_RELEASE_OPERATION: ${{ inputs.operation }}
+        HEX_RELEASE_PACKAGE: ${{ inputs.package }}
+        HEX_RELEASE_DIRECTORY: ${{ inputs.package-directory }}
+        HEX_RELEASE_COMMIT: ${{ inputs.release-commit }}
+        HEX_RELEASE_QUALIFICATION_RUN: ${{ inputs.qualification-run }}
+        HEX_RELEASE_QUALIFICATION_SHA: ${{ inputs.qualification-sha256 }}
+        HEX_RELEASE_ASSETS: ${{ inputs.release-assets-directory }}
+        HEX_RELEASE_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GH_TOKEN: ${{ (inputs.operation == 'upload' || inputs.operation == 'read-back') && github.token || '' }}
+        HEX_ORG_KEY_PUBLISH_API_READ: ${{ inputs.operation == 'upload' && inputs.organization-read-key || '' }}
+      run: |
+        set -euo pipefail
+        bash "$HEX_ACTION_PATH/run.sh"
+
+    - if: inputs.operation == 'qualify'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.scratch.outputs.artifact }}
+        path: ${{ steps.scratch.outputs.work }}/qualified/
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 7
+
+    - if: always()
+      shell: bash
+      env:
+        HEX_RELEASE_WORK: ${{ steps.scratch.outputs.work }}
+      run: |
+        set -euo pipefail
+        if [ -n "$HEX_RELEASE_WORK" ]; then rm -rf -- "$HEX_RELEASE_WORK"; fi
