@@ -156,15 +156,29 @@ def qualification(repository, run_id, commit, name, directory):
     unpack_qualification(zipped, checksum, directory)
 
 
-def qualified_run(repository, commit):
-    endpoint = (f'repos/{repository}/actions/workflows/ci.yml/runs?head_sha={commit}'
-                '&status=success&per_page=100')
-    pages = json.loads(gh('--paginate', '--slurp', endpoint))
+def qualification_order(pages, commit):
+    # Earliest first: every repeat dispatch of one release reuses the run that first qualified it.
     runs = [run for page in pages for run in page['workflow_runs']
             if run.get('head_sha') == commit and run.get('head_branch') == f'kci/{commit}'
             and run.get('event') == 'push' and run.get('conclusion') == 'success']
     require(runs, 'no successful ci.yml qualification for the release commit')
-    return str(max(runs, key=lambda run: (run['run_started_at'], run['id']))['id'])
+    return [str(run['id']) for run in sorted(runs, key=lambda run: (run['run_started_at'], run['id']))]
+
+
+def retained(artifacts, name):
+    return any(a.get('name') == name and a.get('expired') is False
+               for page in artifacts for a in page['artifacts'])
+
+
+def qualified_run(repository, commit, name):
+    endpoint = (f'repos/{repository}/actions/workflows/ci.yml/runs?head_sha={commit}'
+                '&status=success&per_page=100')
+    for run_id in qualification_order(json.loads(gh('--paginate', '--slurp', endpoint)), commit):
+        artifacts = json.loads(gh('--paginate', '--slurp',
+                                  f'repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100'))
+        if retained(artifacts, name):
+            return run_id
+    require(False, 'no successful qualification of the release commit retains this package artifact')
 
 
 def fetch(package, directory, commit, work, qualified_run, default_branch):
@@ -247,7 +261,7 @@ def main():
         qualify(package, directory, commit, work)
     elif mode == 'fetch':
         run, default_branch = extra
-        run = run or qualified_run(os.environ['GITHUB_REPOSITORY'], commit)
+        run = run or qualified_run(os.environ['GITHUB_REPOSITORY'], commit, artifact_name(package))
         require(re.fullmatch(r'[1-9][0-9]*', run), 'qualification-run must be a positive run ID')
         fetch(package, directory, commit, work, run, default_branch)
         print(run)

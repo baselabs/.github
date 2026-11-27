@@ -371,13 +371,29 @@ defmodule BaseLabs.HexRelease do
     stage = case {stage!(target, "release"), stage!(target, "docs"), live!(target)} do
       {_, _, {:served, _}} -> :live
       {:absent, :absent, :missing} when planned == :missing -> publish_package!(target, tar)
+      {{:staged, approval, _}, _, :missing} -> awaiting_approval!(target, "release", approval)
       _ -> held!()
     end
 
     case publish_docs!(target, docs, stage) do
       :live -> IO.puts("Hex serves or accepted the qualified docs archive")
-      {:staged, _, _} -> held!()
+      {:staged, kind, approval} -> awaiting_approval!(target, kind, approval)
     end
+  end
+
+  # The organization requires owner approval: name the page, the stage and Hex's approval checksum.
+  def approval_message(target, kind, approval) when kind in ["release", "docs"] do
+    page = "https://hex.pm/dashboard/staged-releases/#{target.repo || "hexpm"}/#{target.name}/" <>
+             URI.encode(target.version, &URI.char_unreserved?/1) <> if(kind == "docs", do: "/docs", else: "")
+    subject = if kind == "release", do: "package and docs", else: "docs"
+    "Owner approval required for #{subject} of #{target.repo || "hexpm"}/#{target.name} #{target.version}: " <>
+      "#{page} (approval checksum #{approval}); after approval dispatch again on the same commit"
+  end
+
+  defp awaiting_approval!(target, kind, approval) do
+    message = approval_message(target, kind, approval)
+    IO.puts("::notice::" <> message)
+    Mix.raise(message)
   end
 
   def publish_docs!(target, docs, stage) do

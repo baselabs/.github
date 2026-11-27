@@ -14,7 +14,7 @@ inputs:
     description: Full qualified release commit for all publication operations
     required: false
   qualification-run:
-    description: Exact ci.yml run ID. Required for read-back. Upload defaults to the newest successful run of the release commit.
+    description: Exact ci.yml run ID. Required for read-back. Upload defaults to the earliest successful run of the release commit that still retains the package artifact.
     required: false
   qualification-sha256:
     description: SHA-256 of the qualified manifest output by upload, required for read-back
