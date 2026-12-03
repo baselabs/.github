@@ -48,7 +48,7 @@ case "$HEX_RELEASE_OPERATION" in
       cd "$target"
       MIX_ENV=dev mix deps.get --check-locked
       MIX_ENV=dev mix compile --warnings-as-errors
-      MIX_ENV=dev mix docs --warnings-as-errors --output "$work/qualified/docs"
+      MIX_ENV=dev mix run --no-compile --no-start "$HEX_ACTION_PATH/docs.exs" "$work/qualified"
       MIX_ENV=dev mix hex.build --output "$work/qualified/package.tar"
       MIX_ENV=dev mix run --no-compile --no-deps-check --no-start -e '
         lockfile = Mix.Project.config()[:lockfile]
@@ -76,7 +76,8 @@ EOF
       MIX_ENV=prod mix deps.get --check-locked
       MIX_ENV=prod mix compile --warnings-as-errors
     )
-    rm -rf -- "$work/qualified/docs" "$work/qualified/unpacked" "$work/qualified/app" "$work/qualified/metadata.json"
+    rm -rf -- "$work/qualified/docs" "$work/qualified/unpacked" "$work/qualified/app" \
+      "$work/qualified/metadata.json" "$work/qualified/source-ref.json"
     ;;
   upload)
     run="$(archive fetch "$work" "$HEX_RELEASE_QUALIFICATION_RUN" "$HEX_RELEASE_DEFAULT_BRANCH")"

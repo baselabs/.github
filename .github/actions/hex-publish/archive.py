@@ -29,8 +29,9 @@ def git(*args):
     return subprocess.check_output(['git', '--no-replace-objects', *args], stderr=subprocess.DEVNULL)
 
 
-def gh(*args):
-    return subprocess.check_output(['gh', 'api', *args], stderr=subprocess.DEVNULL)
+def gh(*args, stdout=subprocess.PIPE):
+    return subprocess.run(['gh', 'api', *args], stdout=stdout, stderr=subprocess.DEVNULL, check=True,
+                          timeout=300).stdout
 
 
 def output(**fields):
@@ -81,42 +82,74 @@ def qualify(package, directory, commit, work):
     missing, extra = file_differences(files, set(spec['files']))
     require(not missing and not extra, f'package file set differs; missing={missing}, unexpected={extra}')
     check_source(commit, directory, files)
-    check_metadata(package, spec, files, work)
+    version = check_metadata(package, spec, files, work)
+    source_ref = json.loads((work / 'source-ref.json').read_bytes())
+    check_source_ref(package, version, source_ref, files, directory)
     for name, data in files.items():
         path = work / 'unpacked' / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
 
-def docs_commit(archive, name, version):
+def docs_record(archive, name, version):
     require(len(archive) <= MAX_COMPRESSED, 'docs archive exceeds its size limit')
     markers = tar_files(archive, 'r:gz', markers={'index.html', 'release.json'})
     require(set(markers) == {'index.html', 'release.json'}, 'docs lack root index.html or release.json')
     record = json.loads(markers['release.json'], object_pairs_hook=unique_object)
-    require(isinstance(record, dict) and set(record) == {'package', 'version', 'commit'}
+    require(isinstance(record, dict) and set(record) - {'source_ref'} == {'package', 'version', 'commit'}
             and record['package'] == name and record['version'] == version
             and isinstance(record['commit'], str) and re.fullmatch(SHA, record['commit']),
             'docs release.json differs from the package identity')
-    return record['commit']
+    return record
 
 
-def qualification_artifact(repository, run_id, commit, name, run, jobs, artifacts):
-    require(run.get('path') == '.github/workflows/ci.yml' and run.get('event') == 'push'
-            and run.get('head_repository', {}).get('full_name', '').lower() == repository.lower()
-            and run.get('head_sha') == commit and run.get('head_branch') == f'kci/{commit}'
-            and run.get('status') == 'completed' and run.get('conclusion') == 'success',
-            'run is not the successful ci.yml qualification on the release commit')
+def docs_commit(archive, name, version):
+    return docs_record(archive, name, version)['commit']
+
+
+class QualificationRunError(ValueError):
+    pass
+
+
+def qualification_artifact(repository, run_id, commit, name, run, jobs, artifacts, *, confirmed_expiry_only=False):
+    if not isinstance(run, dict):
+        raise QualificationRunError(f'qualification run {run_id}: expected one run object')
+    head = run.get('head_repository')
+    actual_repository = head.get('full_name') if isinstance(head, dict) else None
+    if not isinstance(actual_repository, str) or actual_repository.lower() != repository.lower():
+        raise QualificationRunError(f'qualification repository: expected {repository}, found {actual_repository!r}')
+    for field, label, expected in (
+            ('head_sha', 'release commit', commit), ('path', 'workflow', '.github/workflows/ci.yml'),
+            ('event', 'event', 'push'), ('head_branch', 'branch', f'kci/{commit}'),
+            ('status', 'status', 'completed'), ('conclusion', 'conclusion', 'success')):
+        if run.get(field) != expected:
+            raise QualificationRunError(f'qualification {label}: expected {expected}, found {run.get(field)!r}')
     qualified = [job for page in jobs for job in page['jobs'] if job.get('name') == 'qualified']
-    require(len(qualified) == 1 and qualified[0].get('conclusion') == 'success',
-            'qualification run does not have a successful qualified job')
-    found = [a for page in artifacts for a in page['artifacts'] if a.get('name') == name]
-    require(len(found) == 1, 'qualification must contain exactly one artifact for this package')
+    conclusions = [job.get('conclusion') for job in qualified]
+    if conclusions != ['success']:
+        raise QualificationRunError('qualification must have one successful qualified job: '
+                                    f"expected ['success'], found {conclusions!r}")
+    candidates = [a for page in artifacts for a in page['artifacts']]
+    found = [a for a in candidates if a.get('name') == name]
+    hint = '' if confirmed_expiry_only else '. If it expired, push the landed commit to kci/<full sha>.'
+    require(len(found) == 1, f'qualification must contain exactly one artifact named {name!r}; '
+            f'found {len(found)} matches among {[a.get("name") for a in candidates[:20]]!r}{hint}')
     artifact, = found
-    require(artifact.get('expired') is False and artifact.get('workflow_run', {}).get('id') == int(run_id)
-            and artifact.get('workflow_run', {}).get('head_sha') == commit
-            and re.fullmatch(r'sha256:' + HASH, artifact.get('digest') or '')
+    expired = artifact.get('expired')
+    if expired is not False:
+        if not confirmed_expiry_only:
+            raise ValueError(f'artifact {name!r} expired or has unknown expiry: expected false, found '
+                             f'{expired!r}; push the landed commit to kci/<full sha>')
+        if expired is True:
+            raise ValueError(f'artifact {name!r} expired; push the landed commit to kci/<full sha>')
+        raise ValueError(f'artifact {name!r} has unknown retention status: expected false, found {expired!r}')
+    source = artifact.get('workflow_run') or {}
+    require((source.get('id'), source.get('head_sha')) == (int(run_id), commit),
+            f'artifact {name!r} has invalid provenance: expected run {run_id} at {commit}, '
+            f'found run {source.get("id")!r} at {source.get("head_sha")!r}')
+    require(re.fullmatch(r'sha256:' + HASH, artifact.get('digest') or '')
             and type(artifact.get('id')) is int and artifact['id'] > 0,
-            'qualified package artifact is expired or has invalid provenance')
+            f'artifact {name!r} has invalid provenance: expected a positive id and a SHA-256 digest')
     return artifact
 
 
@@ -140,13 +173,18 @@ def unpack_qualification(archive, expected_digest, directory):
             (directory / item.filename).write_bytes(data)
 
 
-def download_qualification(repository, run_id, commit, name, *, run=None):
+def read_qualification_artifact(repository, run_id, commit, name, *, run=None, confirmed_expiry_only=False):
     api = f'repos/{repository}/actions/runs/{run_id}'
     if run is None:
         run = json.loads(gh(api))
     jobs = json.loads(gh('--paginate', '--slurp', f'{api}/jobs?filter=latest&per_page=100'))
     artifacts = json.loads(gh('--paginate', '--slurp', f'{api}/artifacts?per_page=100'))
-    artifact = qualification_artifact(repository, run_id, commit, name, run, jobs, artifacts)
+    return qualification_artifact(repository, run_id, commit, name, run, jobs, artifacts,
+                                  confirmed_expiry_only=confirmed_expiry_only)
+
+
+def download_qualification(repository, run_id, commit, name, *, run=None):
+    artifact = read_qualification_artifact(repository, run_id, commit, name, run=run)
     zipped = gh(f'repos/{repository}/actions/artifacts/{artifact["id"]}/zip')
     return zipped, artifact['digest']
 
@@ -178,7 +216,7 @@ def qualified_run(repository, commit, name):
                                   f'repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100'))
         if retained(artifacts, name):
             return run_id
-    require(False, 'no successful qualification of the release commit retains this package artifact')
+    require(False, 'no successful qualification retains this package artifact; push the landed commit to kci/<full sha>')
 
 
 def fetch(package, directory, commit, work, qualified_run, default_branch):
@@ -208,7 +246,9 @@ def check_qualified(package, directory, commit, work, spec, *, repo='.'):
                 'package_sha256': digest(artifact), 'docs_sha256': digest(docs)}
     manifest = json.loads((work / 'qualified.json').read_bytes(), object_pairs_hook=unique_object)
     require(manifest == expected, 'qualified artifact identity or file checksums differ')
-    require(docs_commit(docs, package.rsplit('/', 1)[-1], version) == commit, 'qualified docs name another commit')
+    record = docs_record(docs, package.rsplit('/', 1)[-1], version)
+    require(record['commit'] == commit, 'qualified docs name another commit')
+    check_source_ref(package, version, record.get('source_ref'), files, directory, repo=repo)
     return expected, files
 
 
@@ -221,11 +261,30 @@ def plan(package, directory, commit, work):
     return version
 
 
+def release_tags(repo, scoped, legacy):
+    return set(git('-C', str(repo), 'tag', '--list', scoped, legacy).decode().splitlines())
+
+
+def check_source_ref(package, version, source_ref, files, directory, *, repo='.'):
+    require(git('-C', str(repo), 'rev-parse', '--is-shallow-repository').strip() == b'false',
+            f'{package}: source_ref validation needs full checkout history and tags (fetch-depth: 0)')
+    scoped = tag_name(package, version)
+    legacy = 'v' + version
+    tags = release_tags(repo, scoped, legacy)
+    required = legacy if matches_legacy_tag(repo, tags, package, version, files, directory) else scoped
+    path = package_path(directory, 'mix.exs')
+    declared = 'omitted' if source_ref is None else repr(source_ref)
+    require(source_ref == required, f'{package}: {path} docs source_ref is {declared}; '
+            f'required {required!r}. Set source_ref: "{required}" in the docs options.')
+
+
 def refuse_tags(package, version, files, directory, *, repo='.'):
-    tags = set(git('-C', str(repo), 'tag', '--list', tag_name(package, version), 'v' + version).decode().splitlines())
-    require(tag_name(package, version) not in tags, f'package tag already exists: {tag_name(package, version)}')
+    scoped = tag_name(package, version)
+    legacy = 'v' + version
+    tags = release_tags(repo, scoped, legacy)
+    require(scoped not in tags, f'package tag already exists: {scoped}')
     require(not matches_legacy_tag(repo, tags, package, version, files, directory),
-            f'legacy tag already exists: v{version}')
+            f'legacy tag already exists: {legacy}')
 
 
 def identity(package, directory, commit, version):
@@ -279,5 +338,5 @@ if __name__ == '__main__':
         main()
     except (OSError, EOFError, ValueError, KeyError, AttributeError, subprocess.SubprocessError,
             tarfile.TarError, zipfile.BadZipFile) as error:
-        message = str(error) if type(error) is ValueError else 'could not read source or release evidence'
+        message = str(error) if type(error) in (ValueError, QualificationRunError) else 'could not read source or release evidence'
         raise SystemExit(f'Hex publication refused: {message}') from None

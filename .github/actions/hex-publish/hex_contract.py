@@ -9,6 +9,9 @@ import tarfile
 DECLARATION = '.github/hex-packages.json'
 NAME = r'[a-z][a-z0-9_]*'
 PACKAGE = rf'(?:baselabs/)?{NAME}'
+NPM_NAME = r'(?:@[a-z0-9][a-z0-9_.-]*/)?[a-z0-9][a-z0-9_.-]*'
+REPOSITORY_ASSET = r'[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9_-])?'
+REPOSITORY_ARTIFACT = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}'
 VERSION = r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?'
 VERSION_TAG = re.compile(rf'(?:baselabs_{NAME}-)?v({VERSION})')
 CHANGELOG = re.compile(r'changelog(?:\.md|\.markdown|\.txt)?', re.IGNORECASE)
@@ -41,18 +44,44 @@ def unique_object(pairs):
     return record
 
 
-def declarations(raw):
+def repository_declaration(name, entry):
+    require(len(name) <= 214 and re.fullmatch(NPM_NAME, name)
+            and set(entry) == {'distribution', 'ecosystem', 'directory', 'artifact', 'files', 'checksum'},
+            'repository package must use an npm name and declare distribution, ecosystem, directory, '
+            'artifact, files and checksum')
+    require(entry['ecosystem'] == 'npm', 'repository package ecosystem must be npm')
+    require(len(package_directory(entry['directory'])) <= 255, 'repository package directory exceeds 255 characters')
+    artifact = entry['artifact']
+    require(isinstance(artifact, str) and artifact.count('{commit}') <= 1
+            and re.fullmatch(REPOSITORY_ARTIFACT, artifact.replace('{commit}', '0' * 40)),
+            'repository package artifact must expand to a 1-128 character name with at most one {commit}')
+    files = entry['files']
+    require(isinstance(files, list) and 2 <= len(files) <= 100
+            and all(isinstance(name, str) and re.fullmatch(REPOSITORY_ASSET, name)
+                    and not re.fullmatch(r'(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])', name.split('.')[0])
+                    for name in files)
+            and len({name.lower() for name in files}) == len(files),
+            'repository package files must contain 2-100 unique portable root filenames of 1-128 characters')
+    require(entry['checksum'] in files, 'repository package checksum must name an entry in files')
+
+
+def package_declarations(raw):
     try:
         data = json.loads(raw, object_pairs_hook=unique_object)
     except (ValueError, UnicodeError):
         raise ValueError('invalid Hex package declaration JSON') from None
     if not isinstance(data, dict):
         raise ValueError('Hex package declaration must be an object')
+    hex_names = []
     for name, entry in data.items():
+        if isinstance(entry, dict) and entry.get('distribution') == 'repository':
+            repository_declaration(name, entry)
+            continue
         if (not re.fullmatch(PACKAGE, name) or not isinstance(entry, dict)
                 or set(entry) - {'directory', 'files', 'app', 'requirements', 'aliases'}
                 or not {'directory', 'files', 'app', 'requirements'} <= entry.keys()):
             raise ValueError('each Hex package must declare directory, files, app and requirements')
+        hex_names.append(name.rsplit('/', 1)[-1])
         package_directory(entry['directory'])
         require(isinstance(entry['app'], str) and re.fullmatch(NAME, entry['app']),
                 'Hex declaration must name the OTP application')
@@ -77,9 +106,13 @@ def declarations(raw):
                     and segment not in ('.', '..') for segment in path.split('/'))
                 for path in files) or len(set(files)) != len(files)):
             raise ValueError('package files must be unique paths relative to the package directory')
-    if len({name.rsplit('/', 1)[-1] for name in data}) != len(data):
+    if len(set(hex_names)) != len(hex_names):
         raise ValueError('Hex package names must be unique within the repository')
     return data
+
+
+def declarations(raw):
+    return {name: spec for name, spec in package_declarations(raw).items() if 'distribution' not in spec}
 
 
 def tag_name(package, version):

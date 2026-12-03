@@ -59,7 +59,9 @@ defmodule BaseLabs.HexRelease do
   defp operate("qualify", {target, identity, work, _tar}, _sha, _metadata) do
     root = Path.join(work, "docs")
     check(File.regular?(Path.join(root, "index.html")), "qualified docs lack root index.html")
-    record = %{"package" => target.name, "version" => target.version, "commit" => identity["commit"]}
+    source_ref = JSON.decode!(File.read!(Path.join(work, "source-ref.json")))
+    record = %{"package" => target.name, "version" => target.version, "commit" => identity["commit"],
+               "source_ref" => source_ref}
 
     files =
       Path.join(root, "**")
@@ -122,33 +124,45 @@ defmodule BaseLabs.HexRelease do
         Process.sleep(5_000)
         registry_state!(target, attempts - 1)
 
-      _ ->
-        Mix.raise("could not confirm the served package in the signed registry")
+      response ->
+        read_error!("signed registry", response)
     end
   end
 
   def read_back!(target, tar, docs) do
     repo = repo_id(target)
-    case wait_for(fn -> Hex.Repo.get_tarball(repo, target.name, target.version) end) do
+    case wait_for("package archive", fn -> Hex.Repo.get_tarball(repo, target.name, target.version) end) do
       ^tar -> :ok
       _ -> Mix.raise("served package bytes differ from the qualified archive")
     end
     check(registry_state!(target, 30) == :served, "the signed registry does not list the served package")
 
-    case wait_for(fn -> Hex.Repo.get_docs(repo, target.name, target.version) end) do
+    case wait_for("docs archive", fn -> Hex.Repo.get_docs(repo, target.name, target.version) end) do
       ^docs -> :ok
       _ -> Mix.raise("served docs bytes differ from the qualified archive")
     end
   end
 
-  defp wait_for(request, attempts \\ 30) do
+  defp wait_for(resource, request, attempts \\ 30) do
     case request.() do
       {:ok, {200, _, bytes}} when is_binary(bytes) -> bytes
       {:ok, {404, _, _}} when attempts > 1 ->
         Process.sleep(5_000)
-        wait_for(request, attempts - 1)
-      _ -> Mix.raise("Hex has not served both archives; approve any held release and dispatch again")
+        wait_for(resource, request, attempts - 1)
+      response -> read_error!(resource, response)
     end
+  end
+
+  defp read_error!(resource, response) do
+    reason =
+      case response do
+        {:error, {:auth_error, _}} -> "authentication failed"
+        {:ok, {status, _, _}} when status in [401, 403] -> "authentication failed"
+        {:ok, {404, _, _}} -> "absent from Hex"
+        _ -> "unexpected registry response"
+      end
+
+    Mix.raise("Hex #{resource} read failed: #{reason}")
   end
 
   def organization_config! do
@@ -266,19 +280,37 @@ defmodule BaseLabs.HexRelease do
       http_headers: Map.put(config.http_headers, "cache-control", "no-cache")}
   end
 
+  # Names the exchange step that failed with closed, credential-free fields only: the HTTP status
+  # and, from Hex's OAuth refusal, its RFC 6749 error code. No token, assertion or free text.
+  @oauth_errors ~w(invalid_request invalid_client invalid_grant unauthorized_client
+                   unsupported_grant_type invalid_scope access_denied)
+  defp exchange_error!(step, scope, response) do
+    detail =
+      case {step, response} do
+        {:provider, _} -> "no GitHub OIDC provider in this job (permissions: id-token: write)"
+        {_, {:ok, {status, _, %{"error" => code}}}} when code in @oauth_errors -> "HTTP #{status} #{code}"
+        {_, {:ok, {status, _, _}}} when is_integer(status) -> "HTTP #{status}"
+        {_, {:error, _}} -> "request failed"
+        _ -> "unexpected response"
+      end
+
+    Mix.raise("could not exchange GitHub OIDC for the Hex scope #{scope}: #{step}: #{detail}")
+  end
+
   defp with_upload_token(target, action) do
     config = api_config(nil, nil)
     scope = "package:#{target.repo || "hexpm"}/#{target.name}"
     {token, ttl} =
-      with {:ok, {200, _, %{"audience" => audience}}} when is_binary(audience) and audience != "" <-
-             :mix_hex_api_oauth.oidc_audience(config),
-           {:ok, provider} <- :mix_hex_oidc.detect_provider(),
-           {:ok, assertion} <- :mix_hex_oidc.fetch_token(config, provider, audience),
-           {:ok, {200, _, %{"access_token" => value} = grant}} when is_binary(value) and value != "" <-
-             :mix_hex_api_oauth.jwt_bearer_token(config, assertion, scope) do
+      with {:audience, {:ok, {200, _, %{"audience" => audience}}}} when is_binary(audience) and audience != "" <-
+             {:audience, :mix_hex_api_oauth.oidc_audience(config)},
+           {:provider, {:ok, provider}} <- {:provider, :mix_hex_oidc.detect_provider()},
+           {:github_token, {:ok, assertion}} <-
+             {:github_token, :mix_hex_oidc.fetch_token(config, provider, audience)},
+           {:exchange, {:ok, {200, _, %{"access_token" => value} = grant}}} when is_binary(value) and value != "" <-
+             {:exchange, :mix_hex_api_oauth.jwt_bearer_token(config, assertion, scope)} do
         {value, grant["expires_in"]}
       else
-        _ -> Mix.raise("could not exchange GitHub OIDC for the Hex package scope")
+        {step, response} -> exchange_error!(step, scope, response)
       end
     target = Map.merge(target, %{auth: [key: token, oauth: true],
                                  stage: api_config(target.repo, "Bearer " <> token)})
